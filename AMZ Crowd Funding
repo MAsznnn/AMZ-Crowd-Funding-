@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+contract AMZCrowdFunding {
+    IERC20 public amzToken; // The AMZ token used for contributions
+
+    constructor(address _amzTokenAddress) {
+        require(_amzTokenAddress != address(0), "Invalid token address");
+        amzToken = IERC20(_amzTokenAddress);
+    }
+
+    struct Campaign {
+        address creator;      // Who started the campaign
+        string title;         // Campaign title
+        uint256 goal;         // How much AMZ is needed
+        uint256 deadline;     // Timestamp when campaign ends
+        uint256 amountRaised; // How much AMZ collected
+        bool claimed;         // Has creator claimed the tokens
+    }
+
+    uint256 public campaignCount;
+    mapping(uint256 => Campaign) public campaigns;
+    mapping(uint256 => mapping(address => uint256)) public contributions;
+
+    // Pull-over-push: AMZ tokens owed to creators or contributors
+    mapping(address => uint256) public pendingWithdrawals;
+
+    event CampaignCreated(
+        uint256 indexed id,
+        address indexed creator,
+        string title,
+        uint256 goal,
+        uint256 deadline
+    );
+    event Contributed(uint256 indexed id, address indexed contributor, uint256 amount);
+    event CampaignClaimed(uint256 indexed id, uint256 amount);
+    event RefundClaimed(uint256 indexed id, address indexed contributor, uint256 amount);
+
+    // Create a new campaign
+    function createCampaign(string memory _title, uint256 _goal, uint256 _duration) external returns (uint256) {
+        require(_goal > 0, "Goal must be > 0");
+        require(_duration > 0, "Duration must be > 0");
+
+        campaignCount++;
+        uint256 id = campaignCount;
+
+        campaigns[id] = Campaign({
+            creator: msg.sender,
+            title: _title,
+            goal: _goal,
+            deadline: block.timestamp + _duration,
+            amountRaised: 0,
+            claimed: false
+        });
+
+        emit CampaignCreated(id, msg.sender, _title, _goal, campaigns[id].deadline);
+        return id;
+    }
+
+    // Contribute AMZ tokens to a campaign
+    function contribute(uint256 _campaignId, uint256 _amount) external {
+        Campaign storage campaign = campaigns[_campaignId];
+
+        require(block.timestamp < campaign.deadline, "Campaign ended");
+        require(_amount > 0, "Must send AMZ");
+
+        // Pull AMZ tokens from contributor (requires prior approval)
+        bool success = amzToken.transferFrom(msg.sender, address(this), _amount);
+        require(success, "Transfer failed");
+
+        campaign.amountRaised += _amount;
+        contributions[_campaignId][msg.sender] += _amount;
+
+        emit Contributed(_campaignId, msg.sender, _amount);
+    }
+
+    // Claim funds if goal is reached
+    function claimFunds(uint256 _campaignId) external {
+        Campaign storage campaign = campaigns[_campaignId];
+
+        require(block.timestamp >= campaign.deadline, "Campaign still active");
+        require(campaign.amountRaised >= campaign.goal, "Goal not reached");
+        require(!campaign.claimed, "Already claimed");
+        require(msg.sender == campaign.creator, "Only creator can claim");
+
+        campaign.claimed = true;
+        pendingWithdrawals[campaign.creator] += campaign.amountRaised;
+
+        emit CampaignClaimed(_campaignId, campaign.amountRaised);
+    }
+
+    // Refund contributors if goal not reached
+    function getRefund(uint256 _campaignId) external {
+        Campaign storage campaign = campaigns[_campaignId];
+
+        require(block.timestamp >= campaign.deadline, "Campaign still active");
+        require(campaign.amountRaised < campaign.goal, "Goal was reached");
+
+        uint256 amount = contributions[_campaignId][msg.sender];
+        require(amount > 0, "No contribution");
+
+        contributions[_campaignId][msg.sender] = 0;
+        campaign.amountRaised -= amount;
+        pendingWithdrawals[msg.sender] += amount;
+
+        emit RefundClaimed(_campaignId, msg.sender, amount);
+    }
+
+    // Withdraw AMZ
+    function withdraw() external {
+        uint256 amount = pendingWithdrawals[msg.sender];
+        require(amount > 0, "Nothing to withdraw");
+
+        pendingWithdrawals[msg.sender] = 0;
+        bool success = amzToken.transfer(msg.sender, amount);
+        require(success, "Transfer failed");
+    }
+
+    // View Campaign details
+    function getCampaignDetails(uint256 _campaignId) external view returns (Campaign memory) {
+        return campaigns[_campaignId];
+    }
+
+    function getContribution(uint256 _campaignId, address _user) external view returns (uint256) {
+        return contributions[_campaignId][_user];
+    }
+}
